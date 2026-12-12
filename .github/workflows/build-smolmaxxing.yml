@@ -1,0 +1,111 @@
+name: Build smolmaxxing for OPPO (aarch64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build git curl xz-utils file
+
+      - name: Install zig
+        run: |
+          curl -L -o /tmp/zig.tar.xz https://ziglang.org/download/0.15.1/zig-x86_64-linux-0.15.1.tar.xz
+          mkdir -p "$HOME/zig"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/zig" --strip-components=1
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+          "$HOME/zig/zig" version
+
+      - name: Clone smolmaxxing (pinned) and llama.cpp (pinned)
+        run: |
+          git clone https://github.com/hyperionaidev/smolmaxxing.git smolmaxxing
+          cd smolmaxxing
+          git checkout c600635b4e23d8c53ee84e35b7d3c320c7b13ed6
+          git clone https://github.com/ggml-org/llama.cpp third_party/llama.cpp
+          cd third_party/llama.cpp
+          git checkout 8642541
+          git apply ../../patches/llama.cpp-v0.8.0-tvbox.patch
+
+      - name: Build static aarch64 binaries
+        working-directory: smolmaxxing/third_party/llama.cpp
+        run: |
+          cmake -S . -B build-oppo -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=$PWD/../../zigcc/cc \
+            -DCMAKE_CXX_COMPILER=$PWD/../../zigcc/c++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS=-static \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16 \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF
+          ninja -C build-oppo llama-server llama-cli llama-bench
+
+      - name: Build tv-watch memory guard
+        working-directory: smolmaxxing
+        run: |
+          zig cc -target aarch64-linux-musl -O2 -static -o tv-watch tools/tv-watch.c || echo "tv-watch build skipped"
+
+      - name: Build recent llama.cpp for Qwen4 (qwen4exp)
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp llama-qwen4
+          cd llama-qwen4
+          cmake -S . -B build-oppo -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=$PWD/../smolmaxxing/zigcc/cc \
+            -DCMAKE_CXX_COMPILER=$PWD/../smolmaxxing/zigcc/c++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS=-static \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16 \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF
+          ninja -C build-oppo llama-server llama-cli llama-bench
+
+      - name: Package
+        run: |
+          mkdir -p dist/bin dist/bin-qwen4
+          cp smolmaxxing/third_party/llama.cpp/build-oppo/bin/llama-server dist/bin/
+          cp smolmaxxing/third_party/llama.cpp/build-oppo/bin/llama-cli dist/bin/
+          cp smolmaxxing/third_party/llama.cpp/build-oppo/bin/llama-bench dist/bin/
+          cp llama-qwen4/build-oppo/bin/llama-server dist/bin-qwen4/
+          cp llama-qwen4/build-oppo/bin/llama-cli dist/bin-qwen4/
+          cp llama-qwen4/build-oppo/bin/llama-bench dist/bin-qwen4/
+          cp smolmaxxing/tv-watch dist/ 2>/dev/null || true
+          file dist/bin/llama-server
+          ls -lh dist/bin
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smolmaxxing-oppo-binaries
+          path: dist
+          retention-days: 30
+
+      - name: Publish release with binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist && zip -r ../smolmaxxing-oppo-binaries.zip . && cd ..
+          TAG="v$(date +%Y.%m.%d)-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" smolmaxxing-oppo-binaries.zip \
+            --title "smolmaxxing OPPO binaries $TAG" \
+            --notes "Binaires aarch64 statiques (llama-server, llama-cli, llama-bench). Priorite Qwen4 REAP128 uncensored: dezippe dans ~/smolmaxxing, puis ./termux/install-qwen4.sh et ./termux/start-qwen4.sh (port 8091, voir README)."
